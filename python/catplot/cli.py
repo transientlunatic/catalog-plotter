@@ -107,7 +107,9 @@ def smallmultiples(project, catfile, approximant, pipeline, exclude, output, sor
 @click.option("--exclude", multiple=True, help="Event name to leave out (repeatable).")
 @click.option("--output", "-o", default="divergence.pdf", show_default=True)
 @click.option("--width", type=float, default=7.0, show_default=True)
-def divergence(project, catfile, approximant, pipeline, exclude, output, width):
+@click.option("--xlim", type=float, nargs=2, default=(5.5, 38), show_default=True,
+              help="Range of the network SNR axis.")
+def divergence(project, catfile, approximant, pipeline, exclude, output, width, xlim):
     """
     Jensen-Shannon divergence of each posterior from its prior, against network SNR.
     """
@@ -115,7 +117,7 @@ def divergence(project, catfile, approximant, pipeline, exclude, output, width):
 
     events = _load_events(project, catfile, approximant, pipeline, exclude)
     summaries = multiples.summarise_events(events)
-    fig = multiples.plot_divergence_snr(summaries, width=width)
+    fig = multiples.plot_divergence_snr(summaries, width=width, xlim=tuple(xlim))
     fig.savefig(output, dpi=300)
     click.echo(f"Saved to {output}")
 

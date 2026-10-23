@@ -432,12 +432,18 @@ def plot_divergence_snr(
     fontsize=7,
     label_top=2,
     style="paper",
+    xlim=(5.5, 38),
 ):
     """
     Jensen--Shannon divergence between posterior and prior against network
     SNR, one panel per parameter.  The ``label_top`` events with the largest
     divergence in each panel are labelled.
+
+    ``xlim`` is the range of the SNR axis.  A range wider than a factor of
+    three is drawn on a logarithmic axis, and a narrower one on a linear axis.
     """
+    log_axis = xlim[1] / xlim[0] > 3
+    ticks = [t for t in ((6, 10, 20, 30) if log_axis else (6, 8, 10, 12, 14)) if xlim[0] <= t <= xlim[1]]
     ncols = len(properties)
     with plt.rc_context(_PAPER_STYLE if style == "paper" else {}):
         fig, axes = plt.subplots(1, ncols, figsize=(width, 1.9), sharey=True)
@@ -447,13 +453,14 @@ def plot_divergence_snr(
                    if prop in s.jsd and np.isfinite(s.snr) and np.isfinite(s.jsd[prop])]
             snr, div, names = (np.array(v) for v in zip(*pts))
             ax.scatter(snr, div, s=12, color=colour, alpha=0.75, linewidths=0)
-            ax.set_xscale("log")
-            ax.set_xticks([6, 10, 20, 30])
-            ax.set_xticklabels(["6", "10", "20", "30"])
+            if log_axis:
+                ax.set_xscale("log")
+            ax.set_xticks(ticks)
+            ax.set_xticklabels([f"{t:g}" for t in ticks])
             ax.minorticks_off()
-            ax.set_xlim(5.5, 38)
+            ax.set_xlim(*xlim)
             for i in np.argsort(div)[::-1][:label_top]:
-                right = snr[i] > 15
+                right = snr[i] > 0.4 * xlim[1] + 0.6 * xlim[0]
                 ax.annotate(names[i].replace("GW", ""), (snr[i], div[i]), fontsize=5,
                             xytext=(-3 if right else 3, -6 if right else 2),
                             ha="right" if right else "left",
