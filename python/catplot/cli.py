@@ -77,11 +77,15 @@ def _load_events(project, catfile, approximant, pipeline, exclude=()):
               help="Output file. With several pages, -1, -2... is added to the name.")
 @click.option("--sort-by", type=click.Choice(["snr", "name"]), default="snr", show_default=True)
 @click.option("--rows-per-page", type=int, default=0, help="Split over pages of at most this many rows.")
-@click.option("--jsd/--no-jsd", default=False, help="Add a Jensen-Shannon divergence bar to each cell.")
+@click.option("--jsd/--no-jsd", default=False, help="Add a divergence bar to each cell.")
+@click.option("--metric", type=click.Choice(["jsd", "kl"]), default="jsd", show_default=True,
+              help="Divergence shown by the bars: Jensen-Shannon, or Kullback-Leibler of the posterior from the prior.")
+@click.option("--bar-max", type=float, default=None,
+              help="Divergence, in bits, filling a bar (default 1 for jsd, 4 for kl).")
 @click.option("--colour", default="#2b5c8a", show_default=True, help="Fill colour, or 'cycle' for one per row.")
 @click.option("--width", type=float, default=7.0, show_default=True, help="Figure width in inches.")
 def smallmultiples(project, catfile, approximant, pipeline, exclude, output, sort_by,
-                   rows_per_page, jsd, colour, width):
+                   rows_per_page, jsd, metric, bar_max, colour, width):
     """
     Small multiples of the marginal posteriors, one row per event.
     """
@@ -92,7 +96,8 @@ def smallmultiples(project, catfile, approximant, pipeline, exclude, output, sor
     pages = multiples.split_pages(summaries, rows_per_page)
     root, ext = os.path.splitext(output)
     for number, page in enumerate(pages, start=1):
-        fig = multiples.plot_small_multiples(page, jsd=jsd, colour=colour, width=width)
+        fig = multiples.plot_small_multiples(page, jsd=jsd, jsd_max=bar_max, metric=metric,
+                                              colour=colour, width=width)
         path = output if len(pages) == 1 else f"{root}-{number}{ext}"
         fig.savefig(path, dpi=300)
         plt.close(fig)
@@ -109,15 +114,41 @@ def smallmultiples(project, catfile, approximant, pipeline, exclude, output, sor
 @click.option("--width", type=float, default=7.0, show_default=True)
 @click.option("--xlim", type=float, nargs=2, default=(5.5, 38), show_default=True,
               help="Range of the network SNR axis.")
-def divergence(project, catfile, approximant, pipeline, exclude, output, width, xlim):
+@click.option("--metric", type=click.Choice(["jsd", "kl"]), default="jsd", show_default=True,
+              help="Jensen-Shannon divergence, or Kullback-Leibler divergence of the posterior from the prior.")
+def divergence(project, catfile, approximant, pipeline, exclude, output, width, xlim, metric):
     """
-    Jensen-Shannon divergence of each posterior from its prior, against network SNR.
+    Divergence of each posterior from its prior, against network SNR.
     """
     from . import multiples
 
     events = _load_events(project, catfile, approximant, pipeline, exclude)
     summaries = multiples.summarise_events(events)
-    fig = multiples.plot_divergence_snr(summaries, width=width, xlim=tuple(xlim))
+    fig = multiples.plot_divergence_snr(summaries, width=width, xlim=tuple(xlim), metric=metric)
+    fig.savefig(output, dpi=300)
+    click.echo(f"Saved to {output}")
+
+
+@catplot.command()
+@click.option("--project", default=None)
+@click.option("--catfile", default=None)
+@click.option("--approximant", default="IMRPhenomXPHM", show_default=True)
+@click.option("--pipeline", default="bilby", show_default=True)
+@click.option("--exclude", multiple=True, help="Event name to leave out (repeatable).")
+@click.option("--output", "-o", default="information.pdf", show_default=True)
+@click.option("--width", type=float, default=3.4, show_default=True)
+@click.option("--xlim", type=float, nargs=2, default=(5.5, 38), show_default=True,
+              help="Range of the network SNR axis.")
+def information(project, catfile, approximant, pipeline, exclude, output, width, xlim):
+    """
+    Joint information gain of each event (the KL divergence of the posterior from
+    the prior over all sampled parameters), against network SNR.
+    """
+    from . import multiples
+
+    events = _load_events(project, catfile, approximant, pipeline, exclude)
+    summaries = multiples.summarise_events(events)
+    fig = multiples.plot_information_snr(summaries, width=width, xlim=tuple(xlim))
     fig.savefig(output, dpi=300)
     click.echo(f"Saved to {output}")
 

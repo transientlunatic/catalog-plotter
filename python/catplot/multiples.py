@@ -8,7 +8,8 @@ The workflow is in two stages:
 
 1. :func:`summarise_events` reads each event's posterior (and prior) samples
    once, and reduces them to densities on a plotting grid, a
-   Jensen--Shannon divergence for each parameter, and a network SNR.
+   Jensen--Shannon and Kullback--Leibler divergence for each parameter, the
+   joint information gain, and a network SNR.
 2. :func:`plot_small_multiples` and :func:`plot_divergence_snr` draw
    figures from those summaries.
 """
@@ -22,8 +23,9 @@ from scipy.ndimage import gaussian_filter1d
 from .io import read_metafile
 
 # Parameter definitions.  ``xrange`` is the plotted range, ``bounds`` are
-# hard physical/prior bounds used to reflect the KDE (None = unbounded),
-# ``log`` means the density is estimated and plotted in ln(x).
+# hard physical/prior bounds, in the units of the parameter, used to reflect the
+# KDE (None = unbounded), ``log`` means the density is estimated and plotted in
+# ln(x).
 PARAMETERS = {
     "chirp_mass_source": {
         "symbol": r"$\mathcal{M}_\mathrm{src}\,/\,M_\odot$",
@@ -54,7 +56,8 @@ PARAMETERS = {
     "luminosity_distance": {
         "symbol": r"$d_L\,/\,\mathrm{Mpc}$",
         "xrange": (100, 20000),
-        "bounds": (None, None),
+        # The upper limit of the UniformSourceFrame prior used in the analyses
+        "bounds": (None, 20000),
         "log": True,
         "ticks": [100, 1000, 10000],
     },
@@ -167,6 +170,42 @@ def jensen_shannon_divergence(p, q):
     return 0.5 * kl(p, m) + 0.5 * kl(q, m)
 
 
+def kullback_leibler_divergence(p, q):
+    """
+    Kullback--Leibler divergence D(p || q), in bits, of the density ``p`` from
+    the density ``q``, both sampled on the same uniform grid.  This is the
+    information gained in moving from the prior ``q`` to the posterior ``p``.
+    It is not bounded above.
+    """
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    p = p / p.sum()
+    q = q / q.sum()
+    # Guard against the prior underflowing to zero in its far tails
+    q = np.maximum(q, 1e-12 * q.max())
+    mask = p > 0
+    return float(np.sum(p[mask] * np.log2(p[mask] / q[mask])))
+
+
+def joint_information(meta):
+    """
+    The information gained about all of the sampled parameters together, in
+    bits: the Kullback--Leibler divergence of the joint posterior from the
+    joint prior.  This is the quantity that ``dynesty`` reports as the
+    information, and it is computed here from the mean log-likelihood ratio of
+    the posterior samples and the log Bayes factor, as
+    ``H = <ln L>_p - ln B``.
+
+    Returns NaN if the metafile does not contain them.
+    """
+    try:
+        loglike = np.real(np.array(meta["posterior_samples"]["log_likelihood"]))
+        ln_bayes_factor = float(np.ravel(meta["meta_data"]["sampler"]["ln_bayes_factor"])[0])
+    except (KeyError, ValueError, IndexError):
+        return np.nan
+    return float((loglike.mean() - ln_bayes_factor) / np.log(2))
+
+
 @dataclass
 class EventSummary:
     """Plot-ready reduction of one event's posterior and prior samples."""
@@ -177,11 +216,16 @@ class EventSummary:
     posterior: dict = field(default_factory=dict)
     prior: dict = field(default_factory=dict)
     jsd: dict = field(default_factory=dict)
+    kl: dict = field(default_factory=dict)
+    information: float = np.nan
 
 
 def _summarise_property(post, prior, spec, ngrid=400):
-    """Return (display_grid, post_density, prior_density, jsd) for a property."""
+    """Return (display_grid, post_density, prior_density, jsd, kl) for a property."""
     bounds = spec.get("bounds", (None, None))
+    if spec.get("log"):
+        # The densities are estimated in ln(x), so the bounds must be too
+        bounds = tuple(None if b is None else float(np.log(b)) for b in bounds)
     xlo, xhi = spec["xrange"]
     tpost = _transform(post, spec)
     tprior = _transform(prior, spec) if prior is not None else None
@@ -193,7 +237,7 @@ def _summarise_property(post, prior, spec, ngrid=400):
     p = bounded_kde(tpost, display, bounds)
     q = bounded_kde(tprior, display, bounds) if tprior is not None else None
 
-    jsd = np.nan
+    jsd = kl = np.nan
     if tprior is not None:
         # The divergence is evaluated over the full extent of the samples,
         # not just the plotted window, so it isn't altered by the axis range.
@@ -206,12 +250,13 @@ def _summarise_property(post, prior, spec, ngrid=400):
             hi + (pad if bounds[1] is None else 0),
             1024,
         )
-        jsd = jensen_shannon_divergence(
-            bounded_kde(tpost, full, bounds), bounded_kde(tprior, full, bounds)
-        )
+        dpost = bounded_kde(tpost, full, bounds)
+        dprior = bounded_kde(tprior, full, bounds)
+        jsd = jensen_shannon_divergence(dpost, dprior)
+        kl = kullback_leibler_divergence(dpost, dprior)
 
     axis = np.exp(display) if spec.get("log") else display
-    return axis, p, q, jsd
+    return axis, p, q, jsd, kl
 
 
 def summarise_events(events, properties=DEFAULT_PROPERTIES, analysis=None, fs=None):
@@ -248,7 +293,7 @@ def summarise_events(events, properties=DEFAULT_PROPERTIES, analysis=None, fs=No
                     spec = PARAMETERS[prop]
                     prior = np.array(priors[prop]) if prop in priors else None
                     try:
-                        axis, p, q, jsd = _summarise_property(
+                        axis, p, q, jsd, kl = _summarise_property(
                             np.array(posterior[prop]), prior, spec
                         )
                     except ValueError:
@@ -257,6 +302,8 @@ def summarise_events(events, properties=DEFAULT_PROPERTIES, analysis=None, fs=No
                     summary.posterior[prop] = p
                     summary.prior[prop] = q
                     summary.jsd[prop] = jsd
+                    summary.kl[prop] = kl
+                summary.information = joint_information(meta)
         except (FileNotFoundError, OSError, KeyError) as error:
             print(f"Skipping {event['name']}: {error}")
             continue
@@ -281,6 +328,22 @@ def split_pages(items, rows_per_page):
     return [[items[i] for i in chunk] for chunk in np.array_split(np.arange(len(items)), npages)]
 
 
+DIVERGENCE_MAX = {"jsd": 1.0, "kl": 4.0}
+DIVERGENCE_LABEL = {
+    "jsd": {"key": r"$D_\mathrm{JS}$(posterior, prior)",
+            "axis": r"$D_\mathrm{JS}$ (posterior, prior) / bits"},
+    "kl": {"key": r"$D_\mathrm{KL}$(posterior $\|$ prior)",
+           "axis": r"$D_\mathrm{KL}$ (posterior $\|$ prior) / bits"},
+}
+
+
+def _divergences(metric):
+    """A function returning the per-parameter divergences of a summary for ``metric``."""
+    if metric not in DIVERGENCE_MAX:
+        raise ValueError(f"Unknown divergence {metric!r}; use 'jsd' or 'kl'")
+    return lambda summary: summary.jsd if metric == "jsd" else summary.kl
+
+
 def _tick_label(prop, tick):
     if PARAMETERS[prop].get("log") and not PARAMETERS[prop].get("plain_ticks"):
         return rf"$10^{{{int(round(np.log10(tick)))}}}$"
@@ -294,7 +357,8 @@ def plot_small_multiples(
     properties=DEFAULT_PROPERTIES,
     colour="#2b5c8a",
     jsd=False,
-    jsd_max=1.0,
+    jsd_max=None,
+    metric="jsd",
     show_snr=True,
     width=7.0,
     row_height=0.28,
@@ -316,14 +380,22 @@ def plot_small_multiples(
         A single colour for every row, or ``"cycle"`` to colour each row
         differently.
     jsd : bool
-        If true, draw a bar below each cell whose length is the
-        Jensen--Shannon divergence of that posterior from its prior, with the
-        full cell width corresponding to ``jsd_max`` bits.
+        If true, draw a bar below each cell whose length is the divergence of
+        that posterior from its prior, with the full cell width corresponding
+        to ``jsd_max`` bits (1 for the Jensen--Shannon divergence, 4 for the
+        Kullback--Leibler divergence, if not given).
+    metric : {"jsd", "kl"}
+        Which divergence the bars show: the symmetric Jensen--Shannon
+        divergence, or the Kullback--Leibler divergence of the posterior from
+        the prior.
     show_snr : bool
         Print the median network matched-filter SNR beside the event name.
     """
     from .colour import colours as palette
 
+    values = _divergences(metric)
+    if jsd_max is None:
+        jsd_max = DIVERGENCE_MAX[metric]
     nrows = len(summaries)
     ncols = len(properties)
     label_cols = 2 if show_snr else 1
@@ -389,9 +461,9 @@ def plot_small_multiples(
                     if prior is not None:
                         ax.plot(x, prior / scale, color="0.25", linewidth=0.6,
                                 linestyle=(0, (3, 1.5)))
-                    if jsd and np.isfinite(summary.jsd[prop]):
+                    if jsd and np.isfinite(values(summary)[prop]):
                         # xmin/xmax are axes fractions, so the log axis doesn't distort the bar.
-                        frac = min(summary.jsd[prop] / jsd_max, 1.0)
+                        frac = min(values(summary)[prop] / jsd_max, 1.0)
                         ax.axhspan(-0.17, -0.09, xmin=0, xmax=1, color="0.93",
                                    linewidth=0)
                         ax.axhspan(-0.17, -0.09, xmin=0, xmax=frac, color=JSD_COLOUR,
@@ -405,11 +477,11 @@ def plot_small_multiples(
                     ax.set_xticklabels([_tick_label(prop, t) for t in spec["ticks"]])
 
         if jsd:
-            _jsd_key(fig, header / height, fontsize, jsd_max)
+            _jsd_key(fig, header / height, fontsize, jsd_max, metric)
     return fig
 
 
-def _jsd_key(fig, header_frac, fontsize, jsd_max):
+def _jsd_key(fig, header_frac, fontsize, jsd_max, metric="jsd"):
     """A small scale in the top-left corner explaining the divergence bars."""
     key = fig.add_axes([0.012, 1 - header_frac * 0.62, 0.105, header_frac * 0.3])
     key.set_xlim(0, 1)
@@ -420,7 +492,7 @@ def _jsd_key(fig, header_frac, fontsize, jsd_max):
                 clip_on=False)
     key.text(0, -0.25, "0", fontsize=fontsize - 0.5, ha="left", va="top")
     key.text(1, -0.25, f"{jsd_max:g} bit", fontsize=fontsize - 0.5, ha="right", va="top")
-    key.text(0, 1.0, r"$D_\mathrm{JS}$(posterior, prior)", fontsize=fontsize - 0.5,
+    key.text(0, 1.0, DIVERGENCE_LABEL[metric]["key"], fontsize=fontsize - 0.5,
              ha="left", va="bottom", color=JSD_COLOUR)
 
 
@@ -433,15 +505,18 @@ def plot_divergence_snr(
     label_top=2,
     style="paper",
     xlim=(5.5, 38),
+    metric="jsd",
 ):
     """
-    Jensen--Shannon divergence between posterior and prior against network
-    SNR, one panel per parameter.  The ``label_top`` events with the largest
+    Divergence between posterior and prior (Jensen--Shannon, or
+    Kullback--Leibler of the posterior from the prior, according to
+    ``metric``) against network SNR, one panel per parameter.  The ``label_top`` events with the largest
     divergence in each panel are labelled.
 
     ``xlim`` is the range of the SNR axis.  A range wider than a factor of
     three is drawn on a logarithmic axis, and a narrower one on a linear axis.
     """
+    values = _divergences(metric)
     log_axis = xlim[1] / xlim[0] > 3
     ticks = [t for t in ((6, 10, 20, 30) if log_axis else (6, 8, 10, 12, 14)) if xlim[0] <= t <= xlim[1]]
     ncols = len(properties)
@@ -449,8 +524,8 @@ def plot_divergence_snr(
         fig, axes = plt.subplots(1, ncols, figsize=(width, 1.9), sharey=True)
         axes = np.atleast_1d(axes)
         for ax, prop in zip(axes, properties):
-            pts = [(s.snr, s.jsd[prop], s.name) for s in summaries
-                   if prop in s.jsd and np.isfinite(s.snr) and np.isfinite(s.jsd[prop])]
+            pts = [(s.snr, values(s)[prop], s.name) for s in summaries
+                   if prop in values(s) and np.isfinite(s.snr) and np.isfinite(values(s)[prop])]
             snr, div, names = (np.array(v) for v in zip(*pts))
             ax.scatter(snr, div, s=12, color=colour, alpha=0.75, linewidths=0)
             if log_axis:
@@ -472,6 +547,50 @@ def plot_divergence_snr(
             ax.set_axisbelow(True)
             for side in ("right", "top"):
                 ax.spines[side].set_visible(False)
-        axes[0].set_ylabel(r"$D_\mathrm{JS}$ (posterior, prior) / bits", fontsize=fontsize)
+        axes[0].set_ylabel(DIVERGENCE_LABEL[metric]["axis"], fontsize=fontsize)
         fig.tight_layout(w_pad=0.6)
+    return fig
+
+
+def plot_information_snr(
+    summaries,
+    colour="#2b5c8a",
+    width=3.4,
+    fontsize=7,
+    label_top=0,
+    style="paper",
+    xlim=(5.5, 38),
+):
+    """
+    The information gained about all of the parameters together, the
+    Kullback--Leibler divergence of the joint posterior from the joint prior as
+    estimated by nested sampling, against network SNR.  The ``label_top``
+    events with the most information are labelled.
+    """
+    log_axis = xlim[1] / xlim[0] > 3
+    ticks = [t for t in ((6, 10, 20, 30) if log_axis else (6, 8, 10, 12, 14)) if xlim[0] <= t <= xlim[1]]
+    pts = [(s.snr, s.information, s.name) for s in summaries
+           if np.isfinite(s.snr) and np.isfinite(s.information)]
+    snr, info, names = (np.array(v) for v in zip(*pts))
+    with plt.rc_context(_PAPER_STYLE if style == "paper" else {}):
+        fig, ax = plt.subplots(figsize=(width, 2.4))
+        ax.scatter(snr, info, s=14, color=colour, alpha=0.75, linewidths=0)
+        if log_axis:
+            ax.set_xscale("log")
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([f"{t:g}" for t in ticks])
+        ax.minorticks_off()
+        ax.set_xlim(*xlim)
+        ax.set_ylim(bottom=0)
+        for i in np.argsort(info)[::-1][:label_top]:
+            ax.annotate(names[i].replace("GW", ""), (snr[i], info[i]), fontsize=5,
+                        xytext=(3, 2), textcoords="offset points", color="0.3")
+        ax.set_xlabel(r"Network SNR $\rho$", fontsize=fontsize)
+        ax.set_ylabel(r"Joint $D_\mathrm{KL}$ (posterior $\|$ prior) / bits", fontsize=fontsize)
+        ax.tick_params(labelsize=fontsize - 0.5, width=0.6)
+        ax.grid(color="0.92", linewidth=0.5)
+        ax.set_axisbelow(True)
+        for side in ("right", "top"):
+            ax.spines[side].set_visible(False)
+        fig.tight_layout()
     return fig
