@@ -38,7 +38,8 @@ PARAMETERS = {
     "mass_ratio": {
         "symbol": r"$q$",
         "xrange": (0.05, 1),
-        "bounds": (None, 1),
+        # The lower limit is that of the prior used in the analyses
+        "bounds": (0.05, 1),
         "ticks": [0.5, 1],
     },
     "chi_eff": {
@@ -222,7 +223,14 @@ class EventSummary:
 
 def _summarise_property(post, prior, spec, ngrid=400):
     """Return (display_grid, post_density, prior_density, jsd, kl) for a property."""
-    bounds = spec.get("bounds", (None, None))
+    # A bound that the samples cross isn't a bound for this analysis (one run with
+    # a wider mass ratio prior, for example), and reflecting there would be wrong.
+    both = post if prior is None else np.concatenate([post, prior])
+    lo, hi = spec.get("bounds", (None, None))
+    bounds = (  # with a little room for rounding in the stored samples
+        None if lo is None or np.min(both) < lo - 1e-4 * max(1, abs(lo)) else lo,
+        None if hi is None or np.max(both) > hi + 1e-4 * max(1, abs(hi)) else hi,
+    )
     if spec.get("log"):
         # The densities are estimated in ln(x), so the bounds must be too
         bounds = tuple(None if b is None else float(np.log(b)) for b in bounds)
